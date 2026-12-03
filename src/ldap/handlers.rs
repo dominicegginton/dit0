@@ -166,23 +166,59 @@ fn grant_src_matches(
     false
 }
 
+fn get_attr_values<'a>(
+    attrs: &'a HashMap<String, Vec<String>>,
+    attr: &str,
+) -> Option<&'a Vec<String>> {
+    attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(attr))
+        .map(|(_, v)| v)
+}
+
+fn filter_requested_attributes(
+    attrs: HashMap<String, Vec<String>>,
+    requested: &[String],
+) -> Vec<LdapPartialAttribute> {
+    if requested.is_empty() || requested.iter().any(|r| r == "*") {
+        attrs
+            .into_iter()
+            .map(|(k, v)| LdapPartialAttribute {
+                atype: k,
+                vals: v.into_iter().map(|s| s.as_bytes().to_vec()).collect(),
+            })
+            .collect()
+    } else if requested.iter().any(|r| r == "1.1") {
+        vec![]
+    } else {
+        attrs
+            .into_iter()
+            .filter(|(k, _)| requested.iter().any(|r| r.eq_ignore_ascii_case(k)))
+            .map(|(k, v)| LdapPartialAttribute {
+                atype: k,
+                vals: v.into_iter().map(|s| s.as_bytes().to_vec()).collect(),
+            })
+            .collect()
+    }
+}
+
 fn matches_filter(filter: &LdapFilter, attrs: &HashMap<String, Vec<String>>) -> bool {
     match filter {
         LdapFilter::Equality(attr, val)
         | LdapFilter::Approx(attr, val)
         | LdapFilter::GreaterOrEqual(attr, val)
         | LdapFilter::LessOrEqual(attr, val) => {
-            if let Some(values) = attrs.get(attr) {
+            if let Some(values) = get_attr_values(attrs, attr) {
                 return values.iter().any(|v| v.eq_ignore_ascii_case(val));
             }
             false
         }
-        LdapFilter::Present(attr) => attrs.contains_key(attr),
+        LdapFilter::Present(attr) => get_attr_values(attrs, attr).is_some(),
         LdapFilter::And(filters) => filters.iter().all(|f| matches_filter(f, attrs)),
         LdapFilter::Or(filters) => filters.iter().any(|f| matches_filter(f, attrs)),
         LdapFilter::Not(filter) => !matches_filter(filter, attrs),
         LdapFilter::Substring(attr, filter) => {
-            if let Some(values) = attrs.get(attr) {
+            if let Some(values) = get_attr_values(attrs, attr) {
                 return values.iter().any(|v| {
                     let v_lower = v.to_lowercase();
                     if let Some(i) = &filter.initial {
@@ -212,64 +248,6 @@ fn matches_filter(filter: &LdapFilter, attrs: &HashMap<String, Vec<String>>) -> 
             false
         }
         _ => true,
-    }
-}
-
-// Helper: Whois/capmap check
-async fn check_whois_tagged_devices(
-    tailscale: &Tailscale,
-    client_addr: std::net::SocketAddr,
-    msgid: i32,
-) -> Result<Option<LocalWhoIsResponse>, Vec<LdapMsg>> {
-    if client_addr.ip().is_unspecified() {
-        return Ok(None);
-    }
-
-    match tailscale.whois(client_addr.ip()).await {
-        Ok(opt) => {
-            if let Some(w) = &opt {
-                if let Some(name) = w.user_profile.as_ref().map(|u| u.display_name.clone()) {
-                    if name != "Tagged Devices" && name != "Dominic Egginton" {
-                        return Err(vec![LdapMsg {
-                            msgid,
-                            op: LdapOp::BindResponse(LdapBindResponse {
-                                res: LdapResult {
-                                    code: LdapResultCode::OperationsError,
-                                    matcheddn: "".to_string(),
-                                    message: format!(
-                                        "Unexpected whois response '{}'; contact administrator",
-                                        name
-                                    ),
-                                    referral: vec![],
-                                },
-                                saslcreds: None,
-                            }),
-                            ctrl: vec![],
-                        }]);
-                    }
-                } else {
-                    warn!("No display name in whois response for {}", client_addr);
-                }
-            }
-            Ok(opt)
-        }
-        Err(e) => {
-            warn!("LocalAPI whois request failed for {}: {}", client_addr, e);
-            Err(vec![LdapMsg {
-                msgid,
-                op: LdapOp::BindResponse(LdapBindResponse {
-                    res: LdapResult {
-                        code: LdapResultCode::OperationsError,
-                        matcheddn: "".to_string(),
-                        message: "Internal error during authentication; contact administrator"
-                            .to_string(),
-                        referral: vec![],
-                    },
-                    saslcreds: None,
-                }),
-                ctrl: vec![],
-            }])
-        }
     }
 }
 
@@ -731,7 +709,10 @@ async fn handle_search(
             },
             LdapPartialAttribute {
                 atype: "supportedExtension".to_string(),
-                vals: vec![b"1.3.6.1.4.1.1466.20037".to_vec()], // StartTLS
+                vals: vec![
+                    b"1.3.6.1.4.1.1466.20037".to_vec(), // StartTLS
+                    b"1.3.6.1.4.1.4203.1.11.3".to_vec(), // Who am I? (RFC 4532)
+                ],
             },
             LdapPartialAttribute {
                 atype: "supportedControl".to_string(),
@@ -866,13 +847,7 @@ async fn handle_search(
                 attrs.insert("cn".to_string(), vec![group.clone()]);
                 attrs.insert("memberUid".to_string(), vec![username.clone()]);
                 attrs.insert("gidNumber".to_string(), vec![gid_number.clone()]);
-                let allowed_attributes: Vec<LdapPartialAttribute> = attrs
-                    .into_iter()
-                    .map(|(k, v)| LdapPartialAttribute {
-                        atype: k,
-                        vals: v.into_iter().map(|s| s.as_bytes().to_vec()).collect(),
-                    })
-                    .collect();
+                let allowed_attributes = filter_requested_attributes(attrs, &search.attrs);
                 entries.push(LdapMsg {
                     msgid,
                     op: LdapOp::SearchResultEntry(LdapSearchResultEntry {
@@ -889,16 +864,17 @@ async fn handle_search(
             objects::get_all_entries(tailscale, Some((&env, yubikey_db)), base_dn).await;
         for (dn, attrs) in entries_map {
             let match_dn = match search.scope {
-                LdapSearchScope::Base => dn == search.base,
+                LdapSearchScope::Base => dn.eq_ignore_ascii_case(&search.base),
                 LdapSearchScope::OneLevel => {
-                    dn.ends_with(&search.base)
-                        && dn != search.base
+                    dn.to_ascii_lowercase().ends_with(&search.base.to_ascii_lowercase())
+                        && !dn.eq_ignore_ascii_case(&search.base)
                         && !dn
-                            .trim_end_matches(&search.base)
+                            .to_ascii_lowercase()
+                            .trim_end_matches(&search.base.to_ascii_lowercase())
                             .trim_end_matches(',')
                             .contains(',')
                 }
-                LdapSearchScope::Subtree => dn.ends_with(&search.base),
+                LdapSearchScope::Subtree => dn.to_ascii_lowercase().ends_with(&search.base.to_ascii_lowercase()),
                 _ => false,
             };
 
@@ -907,13 +883,7 @@ async fn handle_search(
                     continue;
                 }
 
-                let allowed_attributes: Vec<LdapPartialAttribute> = attrs
-                    .into_iter()
-                    .map(|(k, v)| LdapPartialAttribute {
-                        atype: k,
-                        vals: v.into_iter().map(|s| s.as_bytes().to_vec()).collect(),
-                    })
-                    .collect();
+                let allowed_attributes = filter_requested_attributes(attrs, &search.attrs);
 
                 entries.push(LdapMsg {
                     msgid,
@@ -1019,14 +989,6 @@ pub async fn handle_request(
 ) -> Vec<LdapMsg> {
     let msgid = req.msgid;
 
-    let _ = match check_whois_tagged_devices(tailscale, client_addr, msgid).await {
-        Ok(val) => val,
-        Err(msgs) => return msgs,
-    };
-
-    // check that the request is coming from a device with the "tagged-devices" user in whois, if whois info is available
-    // TODO:
-
     match req.op {
         LdapOp::BindRequest(bind) => {
             handle_bind(
@@ -1073,6 +1035,10 @@ pub async fn handle_request(
                 ctrl: vec![],
             }]
         }
+        LdapOp::AbandonRequest(_) => {
+            // RFC 4511 §4.11: The server MUST NOT send a response to an Abandon operation request.
+            vec![]
+        }
         LdapOp::UnbindRequest => {
             vec![LdapMsg {
                 msgid,
@@ -1103,6 +1069,38 @@ pub async fn handle_request(
                         },
                         name: Some("1.3.6.1.4.1.1466.20037".to_string()),
                         value: None,
+                    }),
+                    ctrl: vec![],
+                }];
+            }
+            // WhoAmI OID: 1.3.6.1.4.1.4203.1.11.3 (RFC 4532)
+            if oid == "1.3.6.1.4.1.4203.1.11.3" {
+                let authz_id = if let Ok(Some(whois)) = tailscale.whois(client_addr.ip()).await {
+                    if let Some(up) = whois.user_profile {
+                        let uid = up.login_name.split('@').next().unwrap_or(&up.login_name);
+                        format!("dn:uid={},ou=people,{}", uid, base_dn)
+                    } else {
+                        "".to_string()
+                    }
+                } else {
+                    "".to_string()
+                };
+                let val_bytes = if authz_id.is_empty() {
+                    None
+                } else {
+                    Some(authz_id.into_bytes())
+                };
+                return vec![LdapMsg {
+                    msgid,
+                    op: LdapOp::ExtendedResponse(LdapExtendedResponse {
+                        res: LdapResult {
+                            code: LdapResultCode::Success,
+                            matcheddn: "".to_string(),
+                            message: "".to_string(),
+                            referral: vec![],
+                        },
+                        name: None,
+                        value: val_bytes,
                     }),
                     ctrl: vec![],
                 }];

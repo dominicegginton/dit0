@@ -17,6 +17,7 @@ const CACHE_TTL_SECS: u64 = 60;
 struct TsApiCache {
     users: Option<(Instant, Vec<User>)>,
     devices: Option<(Instant, Vec<Device>)>,
+    acl_policies: Option<(Instant, serde_json::Value)>,
     whois: HashMap<IpAddr, (Instant, Option<LocalWhoIsResponse>)>,
 }
 
@@ -230,26 +231,49 @@ impl Tailscale {
             (),
             None,
         );
-        let resp = self.client.execute(request).await.unwrap();
+        let resp = self.client.execute(request).await.map_err(|e| APIError {
+            status_code: StatusCode::BAD_GATEWAY,
+            body: format!("HTTP request failed: {}", e),
+        })?;
 
         match resp.status() {
             StatusCode::OK => (),
             s => {
                 return Err(APIError {
                     status_code: s,
-                    body: resp.text().await.unwrap(),
+                    body: resp.text().await.unwrap_or_default(),
                 })
             }
         };
 
-        let text = resp.text().await.unwrap();
+        let text = resp.text().await.unwrap_or_default();
         let re_trailing_comma = regex::Regex::new(r",(\s*[\]}])").unwrap();
         let text_no_trailing_comma = re_trailing_comma.replace_all(&text, "$1");
         let re_comments = regex::Regex::new(r"(?m)^\s*//.*$").unwrap();
         let clean_text = re_comments.replace_all(&text_no_trailing_comma, "");
-        let acl_policies: serde_json::Value = serde_json::from_str(&clean_text).unwrap();
+        let acl_policies: serde_json::Value =
+            serde_json::from_str(&clean_text).unwrap_or(serde_json::Value::Null);
 
         Ok(acl_policies)
+    }
+
+    /// Return ACL policies, serving from cache when fresh.
+    pub async fn cached_get_acl_policies(&self) -> Result<serde_json::Value, APIError> {
+        let ttl = std::time::Duration::from_secs(CACHE_TTL_SECS);
+        {
+            let cache = self.cache.read().await;
+            if let Some((ts, ref val)) = cache.acl_policies {
+                if ts.elapsed() < ttl {
+                    return Ok(val.clone());
+                }
+            }
+        }
+        let policies = self.get_acl_policies().await?;
+        {
+            let mut cache = self.cache.write().await;
+            cache.acl_policies = Some((Instant::now(), policies.clone()));
+        }
+        Ok(policies)
     }
 
     /// Preview ACL rules against a user or ip:port without saving the policy.
@@ -317,7 +341,11 @@ impl Tailscale {
                 } else {
                     let status = resp.status();
                     let body = resp.text().await.unwrap_or_default();
-                    tracing::error!("LocalAPI whois failed: status={}, body={}", status, body);
+                    if status == StatusCode::NOT_FOUND {
+                        tracing::debug!("LocalAPI whois: status={}, body={}", status, body);
+                    } else {
+                        tracing::error!("LocalAPI whois failed: status={}, body={}", status, body);
+                    }
 
                     return Err(APIError {
                         status_code: status,

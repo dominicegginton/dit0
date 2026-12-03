@@ -60,6 +60,15 @@ pub async fn get_all_entries(
     // Only return Tailscale users as LDAP entries, do not merge with LMDB
     let ts_users = tailscale.cached_list_users().await.unwrap_or_default();
 
+    // Fetch ACL policy from Tailscale API for capability grants and POSIX overrides
+    let acl_policy = match tailscale.cached_get_acl_policies().await {
+        Ok(pol) => Some(pol),
+        Err(e) => {
+            tracing::warn!("Failed to fetch ACL policy for POSIX overrides: {}", e);
+            None
+        }
+    };
+
     // Gather devices once so we can lookup a device for a given user and
     // call the LocalAPI `whois` to retrieve `cap_map` values (e.g. shell/home).
     let ts_devices = tailscale.cached_list_devices().await.unwrap_or_default();
@@ -425,33 +434,79 @@ pub async fn get_all_entries(
             .or_insert_with(|| vec![id_str.clone()]);
 
         // Override auto-generated LDAP attributes with values from the
-        // device LocalAPI `CapMap` (`dominicegginton.dev/cap/tsdit0`).
-        // Any string-valued key in the capability object is applied as an
-        // LDAP attribute override, so the ACL policy is the single source of
-        // truth for per-user customisation (loginShell, homeDirectory,
-        // uidNumber, gidNumber, gecos, description, etc.).
+        // ACL policy capability grant (`dominicegginton.dev/cap/tsdit0`).
+        // Any string-valued or integer key in the capability object is applied
+        // as an LDAP attribute override (loginShell, homeDirectory, uidNumber,
+        // gidNumber, gecos, description, etc.).
         let mut cap_overrides: HashMap<String, String> = HashMap::new();
 
-        if let Some(devs) = devices_by_user.get(&user.login_name) {
-            for dev in devs {
-                if let Some(addr) = dev.addresses.first() {
-                    let ip_str = addr.split('/').next().unwrap_or(addr);
-                    if let Ok(ip) = ip_str.parse::<IpAddr>() {
-                        if let Some(Some(whois)) = whois_map.get(&ip) {
-                            if let Some(ref cap_map) = whois.cap_map {
-                                let app_key = "dominicegginton.dev/cap/tsdit0";
-                                if let Some(app_val) = cap_map.get(app_key) {
-                                    // Resolve to a single JSON object (first element if array).
-                                    let obj = app_val.as_object().or_else(|| {
-                                        app_val
-                                            .as_array()
+        if let Some(ref policy) = acl_policy {
+            tracing::debug!("Evaluating ACL policy grants for user={}", user.login_name);
+            if let Some(grants) = policy.get("grants").and_then(|g| g.as_array()) {
+                for grant in grants {
+                    if let Some(grant_obj) = grant.as_object() {
+                        let matches = if let Some(src_arr) =
+                            grant_obj.get("src").and_then(|s| s.as_array())
+                        {
+                            src_arr.iter().any(|src| {
+                                if let Some(src_str) = src.as_str() {
+                                    if src_str == "*" {
+                                        return true;
+                                    }
+                                    if src_str.eq_ignore_ascii_case(&user.login_name)
+                                        || src_str.eq_ignore_ascii_case(&uid)
+                                    {
+                                        return true;
+                                    }
+                                    if let Some(groups) =
+                                        policy.get("groups").and_then(|g| g.as_object())
+                                    {
+                                        if let Some(members) =
+                                            groups.get(src_str).and_then(|m| m.as_array())
+                                        {
+                                            return members.iter().any(|m| {
+                                                if let Some(m_str) = m.as_str() {
+                                                    let m_uid =
+                                                        m_str.split('@').next().unwrap_or(m_str);
+                                                    m_str.eq_ignore_ascii_case(&user.login_name)
+                                                        || m_str.eq_ignore_ascii_case(&uid)
+                                                        || m_uid.eq_ignore_ascii_case(&uid)
+                                                } else {
+                                                    false
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                                false
+                            })
+                        } else {
+                            false
+                        };
+
+                        if matches {
+                            if let Some(app_obj) = grant_obj.get("app").and_then(|a| a.as_object())
+                            {
+                                if let Some(caps) = app_obj.get("dominicegginton.dev/cap/tsdit0") {
+                                    let obj = caps.as_object().or_else(|| {
+                                        caps.as_array()
                                             .and_then(|a| a.first())
                                             .and_then(|v| v.as_object())
                                     });
                                     if let Some(obj) = obj {
                                         for (k, v) in obj {
-                                            if let Some(s) = v.as_str() {
-                                                cap_overrides.insert(k.clone(), s.to_string());
+                                            let val_str = if let Some(s) = v.as_str() {
+                                                Some(s.to_string())
+                                            } else if let Some(n) = v.as_i64() {
+                                                Some(n.to_string())
+                                            } else if let Some(n) = v.as_u64() {
+                                                Some(n.to_string())
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(s) = val_str {
+                                                tracing::info!("Applying ACL capability override for user {}: {}={}", uid, k, s);
+                                                cap_overrides.insert(k.clone(), s);
                                             }
                                         }
                                     }
@@ -460,8 +515,47 @@ pub async fn get_all_entries(
                         }
                     }
                 }
-                if !cap_overrides.is_empty() {
-                    break;
+            }
+        } else {
+            tracing::warn!("No ACL policy available to evaluate overrides for user {}", user.login_name);
+        }
+
+        // Also check connecting device whois cap_map if available as secondary fallback
+        if cap_overrides.is_empty() {
+            if let Some(devs) = devices_by_user.get(&user.login_name) {
+                for dev in devs {
+                    if let Some(addr) = dev.addresses.first() {
+                        let ip_str = addr.split('/').next().unwrap_or(addr);
+                        if let Ok(ip) = ip_str.parse::<IpAddr>() {
+                            if let Some(Some(whois)) = whois_map.get(&ip) {
+                                if let Some(ref cap_map) = whois.cap_map {
+                                    let app_key = "dominicegginton.dev/cap/tsdit0";
+                                    if let Some(app_val) = cap_map.get(app_key) {
+                                        let obj = app_val.as_object().or_else(|| {
+                                            app_val
+                                                .as_array()
+                                                .and_then(|a| a.first())
+                                                .and_then(|v| v.as_object())
+                                        });
+                                        if let Some(obj) = obj {
+                                            for (k, v) in obj {
+                                                if let Some(s) = v.as_str() {
+                                                    cap_overrides.insert(k.clone(), s.to_string());
+                                                } else if let Some(n) = v.as_i64() {
+                                                    cap_overrides.insert(k.clone(), n.to_string());
+                                                } else if let Some(n) = v.as_u64() {
+                                                    cap_overrides.insert(k.clone(), n.to_string());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !cap_overrides.is_empty() {
+                        break;
+                    }
                 }
             }
         }
@@ -479,6 +573,32 @@ pub async fn get_all_entries(
         attrs
             .entry("loginShell".to_string())
             .or_insert_with(|| vec!["/run/current-system/sw/bin/bash".to_string()]);
+
+        // Default shadow and userPassword attributes so nslcd/pam_ldap account checks pass
+        attrs
+            .entry("shadowLastChange".to_string())
+            .or_insert_with(|| vec!["19000".to_string()]);
+        attrs
+            .entry("shadowMin".to_string())
+            .or_insert_with(|| vec!["0".to_string()]);
+        attrs
+            .entry("shadowMax".to_string())
+            .or_insert_with(|| vec!["99999".to_string()]);
+        attrs
+            .entry("shadowWarning".to_string())
+            .or_insert_with(|| vec!["7".to_string()]);
+        attrs
+            .entry("shadowInactive".to_string())
+            .or_insert_with(|| vec!["-1".to_string()]);
+        attrs
+            .entry("shadowExpire".to_string())
+            .or_insert_with(|| vec!["-1".to_string()]);
+        attrs
+            .entry("shadowFlag".to_string())
+            .or_insert_with(|| vec!["0".to_string()]);
+        attrs
+            .entry("userPassword".to_string())
+            .or_insert_with(|| vec!["{CRYPT}*".to_string()]);
 
         // Gecso field is good practice for legacy systems
         attrs
@@ -499,9 +619,10 @@ pub async fn get_all_entries(
         // Extract gid from attrs before we borrow entries_map mutably again for the group
         let user_gid = attrs.get("gidNumber").unwrap().first().unwrap().clone();
 
-        // Ensure a matching Group object exists (User Private Group)
-        // This satisfies "gids must match a group object"
-        let group_dn = format!("cn={},ou=groups,{}", uid, base_dn);
+        // Ensure a matching Group object exists (User Private Group or primary group)
+        // If gidNumber is 100, use standard 'users' group name, otherwise use user's uid
+        let group_name = if user_gid == "100" { "users".to_string() } else { uid.clone() };
+        let group_dn = format!("cn={},ou=groups,{}", group_name, base_dn);
         let group_attrs = entries_map.entry(group_dn).or_default();
 
         group_attrs
@@ -513,7 +634,7 @@ pub async fn get_all_entries(
             ocs.dedup();
         }
 
-        group_attrs.insert("cn".to_string(), vec![uid.clone()]);
+        group_attrs.insert("cn".to_string(), vec![group_name]);
 
         // Use the same gidNumber as the user
         group_attrs.insert("gidNumber".to_string(), vec![user_gid]);
