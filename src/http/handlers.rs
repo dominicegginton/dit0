@@ -43,7 +43,7 @@ pub async fn admin_dashboard(
         .cached_list_devices()
         .await
         .unwrap_or_default();
-    let entries = objects::get_all_entries(&state.tailscale, base_dn).await;
+    let entries = objects::get_all_entries(&state.tailscale, Some((&state.env, state.yubikey_db)), base_dn).await;
 
     let total_users = ts_users.len();
     let total_devices = ts_devices.len();
@@ -726,6 +726,7 @@ pub struct SetupForm {
     pub csrf: Option<String>,
     pub otp: Option<String>,
     pub label: Option<String>,
+    pub key_role: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -773,10 +774,12 @@ async fn render_profile(state: &AppState, user: &User, csrf_token: Option<&str>)
             let reg_date = chrono::DateTime::from_timestamp(key.registered_at as i64, 0)
                 .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
                 .unwrap_or_else(|| "Unknown".to_string());
+            let role = key.key_role.as_deref().unwrap_or("Unspecified");
 
             rows.push_str(&format!(
                 r#"<tr>
                     <td><code>{}</code></td>
+                    <td>{}</td>
                     <td>{}</td>
                     <td>{}</td>
                     <td>
@@ -789,17 +792,18 @@ async fn render_profile(state: &AppState, user: &User, csrf_token: Option<&str>)
                 </tr>"#,
                 escape_fmt(&key.public_id),
                 escape_fmt(label),
+                escape_fmt(role),
                 escape_fmt(&reg_date),
                 csrf,
                 escape_fmt(&key.public_id)
-            ));
+           ));
         }
 
         format!(
             r#"<h4>Registered YubiKeys</h4>
             <table style="width:100%;margin-bottom:1.5rem;">
                 <thead>
-                    <tr><th>Public ID</th><th>Label</th><th>Registered At</th><th>Action</th></tr>
+                    <tr><th>Public ID</th><th>Label</th><th>Role</th><th>Registered At</th><th>Action</th></tr>
                 </thead>
                 <tbody>{}</tbody>
             </table>"#,
@@ -835,6 +839,14 @@ async fn render_profile(state: &AppState, user: &User, csrf_token: Option<&str>)
             <div>
                 <label for="otp" style="display:block;margin-bottom:0.25rem;">YubiKey OTP (touch your key):</label>
                 <input type="password" name="otp" id="otp" required autocomplete="off" autofocus placeholder="Insert YubiKey and press its button" style="width:100%;padding:0.5rem;font-family:monospace;">
+            </div>
+            <div>
+                <label for="key_role" style="display:block;margin-bottom:0.25rem;">Key Role:</label>
+                <select name="key_role" id="key_role" style="width:100%;padding:0.5rem;">
+                    <option value="">Select role</option>
+                    <option value="primary">Primary</option>
+                    <option value="backup">Backup</option>
+                </select>
             </div>
             <button type="submit" style="padding:0.6rem 1.2rem;cursor:pointer;font-weight:bold;">Register YubiKey</button>
         </form>"#,
@@ -885,13 +897,37 @@ pub async fn user(
     let email = claims
         .email
         .clone()
-        .or(claims.email.clone())
+        .or(claims.preferred_username.clone())
+        .or(claims.username.clone())
         .unwrap_or_default();
 
-    let ts_users = state.tailscale.list_users().await.unwrap_or_default();
+    let ts_users = state.tailscale.cached_list_users().await.unwrap_or_default();
+    let email_uid = email.split('@').next().unwrap_or(&email);
+
     let user_obj = ts_users
         .into_iter()
-        .find(|u| u.login_name == email || u.login_name.starts_with(&email));
+        .find(|u| {
+            let u_uid = u.login_name.split('@').next().unwrap_or(&u.login_name);
+            u.login_name.eq_ignore_ascii_case(&email)
+                || u_uid.eq_ignore_ascii_case(email_uid)
+                || (!u.tailnet_id.is_empty() && u.tailnet_id.eq_ignore_ascii_case(&email))
+        })
+        .or_else(|| {
+            if !email.is_empty() {
+                Some(User {
+                    id: claims.sub.clone().unwrap_or_default(),
+                    display_name: claims.name.clone().or_else(|| Some(email.clone())),
+                    login_name: email.clone(),
+                    profile_pic_url: claims.picture.clone(),
+                    tailnet_id: String::new(),
+                    created: chrono::Utc::now(),
+                    role: "member".to_string(),
+                    status: "active".to_string(),
+                })
+            } else {
+                None
+            }
+        });
 
     let csrf_token: String = {
         let mut rng = rand::rng();
@@ -1000,9 +1036,16 @@ pub async fn credentials_setup(
         .into_response();
     }
 
+    let key_role = match form.key_role.as_deref() {
+        Some("primary") => Some("primary".to_string()),
+        Some("backup") => Some("backup".to_string()),
+        _ => None,
+    };
+
     creds.keys.push(objects::YubikeyCredential {
         public_id: public_id.to_string(),
         label: form.label.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        key_role,
         registered_at: now,
     });
 
@@ -1237,6 +1280,7 @@ pub async fn admin_key_register(
     creds.keys.push(objects::YubikeyCredential {
         public_id: public_id.to_string(),
         label: form.label.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        key_role: None,
         registered_at: now,
     });
 

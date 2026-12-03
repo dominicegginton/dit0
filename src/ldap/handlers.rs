@@ -39,6 +39,27 @@ fn extract_user_groups(acl_preview: &serde_json::Value) -> std::collections::Has
     groups
 }
 
+fn check_allow_bind_from_whois(whois: &Option<LocalWhoIsResponse>) -> bool {
+    if let Some(w) = whois {
+        if let Some(cap_map) = &w.cap_map {
+            if let Some(val) = cap_map.get("dominicegginton.dev/cap/tsdit0") {
+                if let serde_json::Value::Array(arr) = val {
+                    return arr.iter().any(|item| {
+                        if let serde_json::Value::Object(obj) = item {
+                            matches!(obj.get("allow_bind"), Some(serde_json::Value::Bool(true)))
+                        } else {
+                            false
+                        }
+                    });
+                } else if let serde_json::Value::Object(obj) = val {
+                    return matches!(obj.get("allow_bind"), Some(serde_json::Value::Bool(true)));
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Check whether any matching grant has a cap with `allow_bind = true`.
 fn check_allow_bind(
     policy: &serde_json::Value,
@@ -346,13 +367,56 @@ async fn handle_bind(
         };
 
         let ts_users = tailscale.cached_list_users().await.unwrap_or_default();
-        let matched_user = ts_users.into_iter().find(|u| {
+        let raw_uid = raw_identity.split('@').next().unwrap_or(&raw_identity);
+
+        let mut matched_user = ts_users.into_iter().find(|u| {
             let uid_part = u.login_name.split('@').next().unwrap_or("");
             uid_part.eq_ignore_ascii_case(&raw_identity)
                 || u.login_name.eq_ignore_ascii_case(&raw_identity)
                 || (!u.tailnet_id.is_empty() && u.tailnet_id.eq_ignore_ascii_case(&raw_identity))
                 || (!u.id.is_empty() && u.id.eq_ignore_ascii_case(&raw_identity))
+                || uid_part.eq_ignore_ascii_case(raw_uid)
         });
+
+        if matched_user.is_none() {
+            if let Ok(Some(whois)) = tailscale.whois(client_addr.ip()).await {
+                if let Some(up) = whois.user_profile {
+                    let up_uid = up.login_name.split('@').next().unwrap_or(&up.login_name);
+                    if up.login_name.eq_ignore_ascii_case(&raw_identity)
+                        || up_uid.eq_ignore_ascii_case(raw_uid)
+                    {
+                        matched_user = Some(crate::tailscale::User {
+                            id: up.id.map(|i| i.to_string()).unwrap_or_default(),
+                            display_name: Some(up.display_name),
+                            login_name: up.login_name,
+                            profile_pic_url: up.profile_pic_url,
+                            tailnet_id: String::new(),
+                            created: chrono::Utc::now(),
+                            role: up.role.unwrap_or_else(|| "member".to_string()),
+                            status: "active".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if matched_user.is_none() && !raw_identity.is_empty() {
+            let login_name = if raw_identity.contains('@') {
+                raw_identity.clone()
+            } else {
+                format!("{}@{}", raw_identity, config.ts_id)
+            };
+            matched_user = Some(crate::tailscale::User {
+                id: String::new(),
+                display_name: Some(raw_identity.clone()),
+                login_name,
+                profile_pic_url: None,
+                tailnet_id: String::new(),
+                created: chrono::Utc::now(),
+                role: "member".to_string(),
+                status: "active".to_string(),
+            });
+        }
 
         let user = match matched_user {
             Some(u) => u,
@@ -381,50 +445,38 @@ async fn handle_bind(
             .unwrap_or(&user.login_name);
         let user_dn = format!("uid={},ou=people,{}", canonical_uid, base_dn);
 
-        let policy = match tailscale.get_acl_policies().await {
-            Ok(p) => p,
+        let client_whois = tailscale.whois(client_addr.ip()).await.ok().flatten();
+
+        let allowed = match tailscale.get_acl_policies().await {
+            Ok(policy) => {
+                match tailscale
+                    .preview_acl(&config.ts_id, "user", &user.login_name, policy.clone())
+                    .await
+                {
+                    Ok(acl_preview) => {
+                        let user_groups = extract_user_groups(&acl_preview);
+                        check_allow_bind(&policy, &user_groups)
+                            || check_allow_bind_from_whois(&client_whois)
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Failed to preview ACL: {} — falling back to whois cap_map",
+                            e
+                        );
+                        check_allow_bind_from_whois(&client_whois)
+                    }
+                }
+            }
             Err(e) => {
-                tracing::warn!("Failed to fetch ACL policy: {}", e);
-                return vec![LdapMsg {
-                    msgid,
-                    op: LdapOp::BindResponse(LdapBindResponse {
-                        res: LdapResult {
-                            code: LdapResultCode::OperationsError,
-                            matcheddn: "".to_string(),
-                            message: "Internal error during ACL check".to_string(),
-                            referral: vec![],
-                        },
-                        saslcreds: None,
-                    }),
-                    ctrl: vec![],
-                }];
+                tracing::warn!(
+                    "Failed to fetch ACL policy from Tailscale API: {} — falling back to whois cap_map",
+                    e
+                );
+                check_allow_bind_from_whois(&client_whois)
             }
         };
 
-        let acl_preview = match tailscale
-            .preview_acl(&config.ts_id, "user", &user.login_name, policy.clone())
-            .await
-        {
-            Ok(json) => json,
-            Err(_) => {
-                return vec![LdapMsg {
-                    msgid,
-                    op: LdapOp::BindResponse(LdapBindResponse {
-                        res: LdapResult {
-                            code: LdapResultCode::OperationsError,
-                            matcheddn: "".to_string(),
-                            message: "Internal error during ACL preview".to_string(),
-                            referral: vec![],
-                        },
-                        saslcreds: None,
-                    }),
-                    ctrl: vec![],
-                }];
-            }
-        };
-
-        let user_groups = extract_user_groups(&acl_preview);
-        if !check_allow_bind(&policy, &user_groups) {
+        if !allowed {
             audit::ldap_bind_failure(client_addr, &user_dn, "denied by ACL cap map");
             return vec![LdapMsg {
                 msgid,
@@ -594,6 +646,8 @@ fn scope_str(scope: &LdapSearchScope) -> &'static str {
 }
 
 async fn handle_search(
+    env: Arc<Environment>,
+    yubikey_db: Database,
     tailscale: &Tailscale,
     config: &Config,
     msgid: i32,
@@ -828,7 +882,7 @@ async fn handle_search(
         }
     } else {
         // Default: return regular entries
-        let entries_map = objects::get_all_entries(tailscale, base_dn).await;
+        let entries_map = objects::get_all_entries(tailscale, Some((&env, yubikey_db)), base_dn).await;
         for (dn, attrs) in entries_map {
             let match_dn = match search.scope {
                 LdapSearchScope::Base => dn == search.base,
@@ -988,6 +1042,8 @@ pub async fn handle_request(
         }
         LdapOp::SearchRequest(search) => {
             handle_search(
+                env,
+                yubikey_db,
                 tailscale,
                 config,
                 msgid,

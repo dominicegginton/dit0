@@ -1,5 +1,6 @@
 use crate::tailscale::Tailscale;
 use futures::future::join_all;
+use lmdb::{Database, Environment, Transaction};
 use std::collections::HashMap;
 use std::net::IpAddr;
 
@@ -8,6 +9,8 @@ pub struct YubikeyCredential {
     pub public_id: String,
     #[serde(default)]
     pub label: Option<String>,
+    #[serde(default)]
+    pub key_role: Option<String>,
     pub registered_at: u64,
 }
 
@@ -51,6 +54,7 @@ fn stable_hash(s: &str) -> u32 {
 
 pub async fn get_all_entries(
     tailscale: &Tailscale,
+    env: Option<(&Environment, Database)>,
     base_dn: &str,
 ) -> HashMap<String, HashMap<String, Vec<String>>> {
     // Only return Tailscale users as LDAP entries, do not merge with LMDB
@@ -343,12 +347,31 @@ pub async fn get_all_entries(
                 "inetOrgPerson".to_string(),
                 "posixAccount".to_string(),
                 "shadowAccount".to_string(),
+                "yubiKeyUser".to_string(),
+                "yubikeyUser".to_string(),
                 "tailscaleObject".to_string(),
             ]);
         // Deduplicate objectClass
         if let Some(ocs) = attrs.get_mut("objectClass") {
             ocs.sort();
             ocs.dedup();
+        }
+
+        // Look up registered YubiKeys from LMDB for yubiKeyId / yubikeyPublicId attributes
+        if let Some((lmdb_env, db)) = env {
+            let creds_opt: Option<UserCredentials> = lmdb_env.begin_ro_txn().ok().and_then(|txn| {
+                txn.get(db, &dn.as_bytes())
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(bytes).ok())
+            });
+
+            if let Some(creds) = creds_opt {
+                let key_ids: Vec<String> = creds.keys.iter().map(|k| k.public_id.clone()).collect();
+                if !key_ids.is_empty() {
+                    attrs.insert("yubiKeyId".to_string(), key_ids.clone());
+                    attrs.insert("yubikeyPublicId".to_string(), key_ids);
+                }
+            }
         }
 
         attrs.insert("uid".to_string(), vec![uid.clone()]);
@@ -511,7 +534,7 @@ pub async fn get_user_profile(
     base_dn: &str,
     username: &str,
 ) -> Option<HashMap<String, Vec<String>>> {
-    let entries = get_all_entries(tailscale, base_dn).await;
+    let entries = get_all_entries(tailscale, None, base_dn).await;
 
     let expected_dn = format!("uid={},ou=people,{}", username, base_dn);
     entries.get(&expected_dn).cloned()

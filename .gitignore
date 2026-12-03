@@ -4,3 +4,4 @@ tsnet
 otp_hmac_key
 ts_api_key
 yubico_secret_key
+pre-commit-config.yaml

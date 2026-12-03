@@ -133,7 +133,7 @@ cargo build --release
 CONFIG_FILE=config.json ./target/release/dit0
 ```
 
-The server joins your tailnet and listens on LDAPS (636) and HTTPS (443). Users access the web UI to set up their password and TOTP, then authenticate to LDAP-bound devices with `password::totp_code`.
+The server joins your tailnet and listens on LDAPS (636) and HTTPS (443). Users access the web portal over Tailscale HTTPS to register their primary and backup YubiKeys, then authenticate to LDAP-bound services or SSH/PAM hosts by touching any registered YubiKey at the password prompt.
 
 ## NixOS
 

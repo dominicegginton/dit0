@@ -130,9 +130,13 @@ pub fn attribute_types() -> Vec<String> {
     v.push("( 2.16.840.1.113730.3.1.36 NAME 'vendorName' DESC 'RFC 3045: vendor name' EQUALITY caseExactMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 SINGLE-VALUE NO-USER-MODIFICATION USAGE dSAOperation )".into());
     v.push("( 2.16.840.1.113730.3.1.37 NAME 'vendorVersion' DESC 'RFC 3045: vendor version' EQUALITY caseExactMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 SINGLE-VALUE NO-USER-MODIFICATION USAGE dSAOperation )".into());
 
-    // ── YubiKey attributes (custom OIDs) ──
+    // ── YubiKey attributes ──
+    // Standard OIDs from the public yubikey-ldap schema (Logix), plus a
+    // dit0 compatibility alias.  Keeping both lets existing PAM clients use
+    // yubiKeyId while newer clients can use yubikeyPublicId.
+    v.push("( 1.3.6.1.4.1.40789.2012.11.1.2.1.1 NAME 'yubiKeyId' DESC 'Yubico YubiKey public ID' EQUALITY caseIgnoreIA5Match SYNTAX 1.3.6.1.4.1.1466.115.121.1.26 )".into());
     let yk_base = format!("{}.1", DIT0_OID_BASE);
-    v.push(format!("( {}.1 NAME 'yubikeyPublicId' DESC 'YubiKey modhex public ID prefix' EQUALITY caseIgnoreMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 )", yk_base));
+    v.push(format!("( {}.1 NAME 'yubikeyPublicId' DESC 'dit0 YubiKey modhex public ID prefix' EQUALITY caseIgnoreMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 )", yk_base));
 
     // ── Sudo attributes (1.3.6.1.4.1.15953.9.1.*) ──
     v.push("( 1.3.6.1.4.1.15953.9.1.1 NAME 'sudoUser' DESC 'sudo user or group' EQUALITY caseExactIA5Match SYNTAX 1.3.6.1.4.1.1466.115.121.1.26 )".into());
@@ -226,8 +230,9 @@ pub fn object_classes() -> Vec<String> {
     v.push("( 1.3.6.1.1.1.2.6 NAME 'ipHost' DESC 'RFC 2307: an IP host' SUP top AUXILIARY MUST ( cn $ ipHostNumber ) MAY ( description ) )".into());
 
     // ── YubiKey User ──
+    v.push("( 1.3.6.1.4.1.40789.2012.11.1.2.2.1 NAME 'yubiKeyUser' DESC 'Yubico YubiKey authenticated user' SUP top AUXILIARY MAY yubiKeyId )".into());
     let yk_oc_base = format!("{}.3", DIT0_OID_BASE);
-    v.push(format!("( {}.1 NAME 'yubikeyUser' DESC 'YubiKey authenticated user' SUP top AUXILIARY MAY ( yubikeyPublicId ) )", yk_oc_base));
+    v.push(format!("( {}.1 NAME 'yubikeyUser' DESC 'dit0 YubiKey authenticated user' SUP top AUXILIARY MAY ( yubikeyPublicId ) )", yk_oc_base));
 
     // ── Sudo (1.3.6.1.4.1.15953.9.2.1) ──
     v.push("( 1.3.6.1.4.1.15953.9.2.1 NAME 'sudoRole' DESC 'Sudoer entry' SUP top STRUCTURAL MUST cn MAY ( sudoUser $ sudoHost $ sudoCommand $ sudoRunAsUser $ sudoRunAsGroup $ sudoOption $ sudoOrder $ sudoNotBefore $ sudoNotAfter $ description ) )".into());
