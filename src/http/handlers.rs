@@ -43,7 +43,12 @@ pub async fn admin_dashboard(
         .cached_list_devices()
         .await
         .unwrap_or_default();
-    let entries = objects::get_all_entries(&state.tailscale, Some((&state.env, state.yubikey_db)), base_dn).await;
+    let entries = objects::get_all_entries(
+        &state.tailscale,
+        Some((&state.env, state.yubikey_db)),
+        base_dn,
+    )
+    .await;
 
     let total_users = ts_users.len();
     let total_devices = ts_devices.len();
@@ -78,16 +83,18 @@ pub async fn admin_dashboard(
     for u in &ts_users {
         let uid = u.login_name.split('@').next().unwrap_or(&u.login_name);
         let dn = format!("uid={},ou=people,{}", uid, base_dn);
-        let creds_opt: Option<objects::UserCredentials> = state.env.begin_ro_txn().ok().and_then(|txn| {
-            txn.get(state.yubikey_db, &dn.as_bytes())
-                .ok()
-                .and_then(|b| serde_json::from_slice::<objects::UserCredentials>(b).ok())
-        });
+        let creds_opt: Option<objects::UserCredentials> =
+            state.env.begin_ro_txn().ok().and_then(|txn| {
+                txn.get(state.yubikey_db, &dn.as_bytes())
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<objects::UserCredentials>(b).ok())
+            });
         let keys = creds_opt.map(|c| c.keys).unwrap_or_default();
 
         let mut keys_display = String::new();
         if keys.is_empty() {
-            keys_display.push_str("<span style=\"color:var(--gray);font-style:italic;\">None</span>");
+            keys_display
+                .push_str("<span style=\"color:var(--gray);font-style:italic;\">None</span>");
         } else {
             keys_display.push_str("<ul style=\"list-style:none;padding:0;margin:0;\">");
             for k in &keys {
@@ -758,11 +765,12 @@ async fn render_profile(state: &AppState, user: &User, csrf_token: Option<&str>)
     let base_dn = &state.config.base_dn;
     let dn = format!("uid={},ou=people,{}", username, base_dn);
 
-    let creds_opt: Option<objects::UserCredentials> = state.env.begin_ro_txn().ok().and_then(|txn| {
-        txn.get(state.yubikey_db, &dn.as_bytes())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<objects::UserCredentials>(bytes).ok())
-    });
+    let creds_opt: Option<objects::UserCredentials> =
+        state.env.begin_ro_txn().ok().and_then(|txn| {
+            txn.get(state.yubikey_db, &dn.as_bytes())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<objects::UserCredentials>(bytes).ok())
+        });
 
     let keys = creds_opt.map(|c| c.keys).unwrap_or_default();
     let csrf = csrf_token.unwrap_or("");
@@ -901,7 +909,11 @@ pub async fn user(
         .or(claims.username.clone())
         .unwrap_or_default();
 
-    let ts_users = state.tailscale.cached_list_users().await.unwrap_or_default();
+    let ts_users = state
+        .tailscale
+        .cached_list_users()
+        .await
+        .unwrap_or_default();
     let email_uid = email.split('@').next().unwrap_or(&email);
 
     let user_obj = ts_users
@@ -1044,7 +1056,11 @@ pub async fn credentials_setup(
 
     creds.keys.push(objects::YubikeyCredential {
         public_id: public_id.to_string(),
-        label: form.label.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        label: form
+            .label
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         key_role,
         registered_at: now,
     });
@@ -1205,22 +1221,25 @@ pub async fn admin_key_register(
     }
 
     let admin_user = claims.email.clone().unwrap_or_else(|| "admin".to_string());
-    let target_user = form
-        .target_user
-        .as_deref()
-        .unwrap_or("")
-        .trim();
+    let target_user = form.target_user.as_deref().unwrap_or("").trim();
     if target_user.is_empty() {
         audit::credentials_rejected(&admin_user, "missing target user for key registration");
         return Html(layout("Error", "<h1>Target user required</h1>")).into_response();
     }
-    let username = target_user.split('@').next().unwrap_or(target_user).to_string();
+    let username = target_user
+        .split('@')
+        .next()
+        .unwrap_or(target_user)
+        .to_string();
     let base_dn = &state.config.base_dn;
     let dn = format!("uid={},ou=people,{}", username, base_dn);
 
     let otp = form.otp.as_deref().unwrap_or("").trim();
     if !yubikey::is_valid_otp(otp) {
-        audit::credentials_rejected(&admin_user, &format!("invalid YubiKey OTP for {}", username));
+        audit::credentials_rejected(
+            &admin_user,
+            &format!("invalid YubiKey OTP for {}", username),
+        );
         return Html(layout(
             "Error",
             "<h1>Invalid YubiKey OTP</h1><p>Please touch a valid YubiKey into the input field.</p><p><a href=\"/admin\">Back to Admin</a></p>",
@@ -1279,7 +1298,11 @@ pub async fn admin_key_register(
 
     creds.keys.push(objects::YubikeyCredential {
         public_id: public_id.to_string(),
-        label: form.label.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        label: form
+            .label
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         key_role: None,
         registered_at: now,
     });
@@ -1341,16 +1364,16 @@ pub async fn admin_key_revoke(
     }
 
     let admin_user = claims.email.clone().unwrap_or_else(|| "admin".to_string());
-    let target_user = form
-        .target_user
-        .as_deref()
-        .unwrap_or("")
-        .trim();
+    let target_user = form.target_user.as_deref().unwrap_or("").trim();
     if target_user.is_empty() {
         audit::credentials_rejected(&admin_user, "missing target user for key revocation");
         return Html(layout("Error", "<h1>Target user required</h1>")).into_response();
     }
-    let username = target_user.split('@').next().unwrap_or(target_user).to_string();
+    let username = target_user
+        .split('@')
+        .next()
+        .unwrap_or(target_user)
+        .to_string();
     let base_dn = &state.config.base_dn;
     let dn = format!("uid={},ou=people,{}", username, base_dn);
 
@@ -1416,7 +1439,10 @@ pub async fn admin_key_revoke(
         ))
         .into_response()
     } else {
-        audit::credentials_rejected(&admin_user, &format!("failed to revoke key for {}", username));
+        audit::credentials_rejected(
+            &admin_user,
+            &format!("failed to revoke key for {}", username),
+        );
         Html(layout("Error", "<h1>Failed to revoke YubiKey</h1>")).into_response()
     }
 }

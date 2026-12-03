@@ -97,16 +97,10 @@ in
       '';
     };
 
-    # PAM LDAP integration
-    security.pam.ldap = {
-      enable = true;
-      base = cfg.base_dn;
-      server = cfg.server;
-    };
-
     # Automatically create home directories on login via pam_mkhomedir
-    security.pam.makeHomeDir.enable = lib.mkIf cfg.makeHomeDir true;
     security.pam.services.sshd.makeHomeDir = lib.mkIf cfg.makeHomeDir true;
+    security.pam.services.login.makeHomeDir = lib.mkIf cfg.makeHomeDir true;
+    security.pam.services.sudo.makeHomeDir = lib.mkIf cfg.makeHomeDir true;
 
     # OpenSSH daemon configuration hardened with secure defaults
     services.openssh = lib.mkIf cfg.enableSshd {

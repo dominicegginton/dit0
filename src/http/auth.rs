@@ -32,11 +32,7 @@ fn has_cap(
     false
 }
 
-async fn check_cap_from_policy(
-    state: &AppState,
-    login_name: &str,
-    required_field: &str,
-) -> bool {
+async fn check_cap_from_policy(state: &AppState, login_name: &str, required_field: &str) -> bool {
     let policy = match state.tailscale.get_acl_policies().await {
         Ok(p) => p,
         Err(_) => return false,

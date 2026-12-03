@@ -228,11 +228,7 @@ async fn check_whois_tagged_devices(
     match tailscale.whois(client_addr.ip()).await {
         Ok(opt) => {
             if let Some(w) = &opt {
-                if let Some(name) = w
-                    .user_profile
-                    .as_ref()
-                    .map(|u| u.display_name.clone())
-                {
+                if let Some(name) = w.user_profile.as_ref().map(|u| u.display_name.clone()) {
                     if name != "Tagged Devices" && name != "Dominic Egginton" {
                         return Err(vec![LdapMsg {
                             msgid,
@@ -240,7 +236,10 @@ async fn check_whois_tagged_devices(
                                 res: LdapResult {
                                     code: LdapResultCode::OperationsError,
                                     matcheddn: "".to_string(),
-                                    message: format!("Unexpected whois response '{}'; contact administrator", name),
+                                    message: format!(
+                                        "Unexpected whois response '{}'; contact administrator",
+                                        name
+                                    ),
                                     referral: vec![],
                                 },
                                 saslcreds: None,
@@ -514,7 +513,11 @@ async fn handle_bind(
         let public_id = match yubikey::extract_public_id(trimmed_password) {
             Some(id) => id,
             None => {
-                audit::ldap_bind_failure(client_addr, &user_dn, "could not extract YubiKey public ID");
+                audit::ldap_bind_failure(
+                    client_addr,
+                    &user_dn,
+                    "could not extract YubiKey public ID",
+                );
                 return vec![LdapMsg {
                     msgid,
                     op: LdapOp::BindResponse(LdapBindResponse {
@@ -882,7 +885,8 @@ async fn handle_search(
         }
     } else {
         // Default: return regular entries
-        let entries_map = objects::get_all_entries(tailscale, Some((&env, yubikey_db)), base_dn).await;
+        let entries_map =
+            objects::get_all_entries(tailscale, Some((&env, yubikey_db)), base_dn).await;
         for (dn, attrs) in entries_map {
             let match_dn = match search.scope {
                 LdapSearchScope::Base => dn == search.base,
@@ -905,11 +909,9 @@ async fn handle_search(
 
                 let allowed_attributes: Vec<LdapPartialAttribute> = attrs
                     .into_iter()
-                    .map(|(k, v)| {
-                        LdapPartialAttribute {
-                            atype: k,
-                            vals: v.into_iter().map(|s| s.as_bytes().to_vec()).collect(),
-                        }
+                    .map(|(k, v)| LdapPartialAttribute {
+                        atype: k,
+                        vals: v.into_iter().map(|s| s.as_bytes().to_vec()).collect(),
                     })
                     .collect();
 

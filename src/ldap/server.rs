@@ -48,8 +48,10 @@ pub async fn handle_client(
                 let ts_c = tailscale.clone();
                 let base_dn_c = base_dn.clone();
                 let peer = addr;
-                let resp =
-                    handle_request(env_c, yk_db_c, &yk_val_c, &base_dn_c, req, &ts_c, &config, peer).await;
+                let resp = handle_request(
+                    env_c, yk_db_c, &yk_val_c, &base_dn_c, req, &ts_c, &config, peer,
+                )
+                .await;
                 for msg in resp {
                     if let Err(e) = framed.send(msg).await {
                         error!("Failed to send response: {}", e);
