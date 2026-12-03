@@ -77,22 +77,21 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    # NSS and PAM LDAP daemon (nslcd) configuration
-    services.nslcd = {
+    # NixOS LDAP client configuration (uses nss_pam_ldapd / nslcd underneath)
+    users.ldap = {
       enable = true;
-      settings = {
-        uri = cfg.server;
-        base = cfg.base_dn;
-        ssl = cfg.ssl;
-        tls_reqcert = cfg.tls_reqcert;
-      }
-      // lib.optionalAttrs (cfg.bind_dn != null) { binddn = cfg.bind_dn; }
-      // lib.optionalAttrs (cfg.bind_password_file != null) { rootpwmoddn = cfg.bind_password_file; }
-      // lib.optionalAttrs (cfg.tls_cacertfile != null) { tls_cacertfile = cfg.tls_cacertfile; };
+      server = cfg.server;
+      base = cfg.base_dn;
+      useTLS = cfg.ssl == "on" || cfg.ssl == "start_tls";
+      daemon.enable = true;
       extraConfig = ''
+        tls_reqcert ${cfg.tls_reqcert}
         base passwd ou=people,${cfg.base_dn}
         base group ou=groups,${cfg.base_dn}
         base shadow ou=people,${cfg.base_dn}
+        ${lib.optionalString (cfg.bind_dn != null) "binddn ${cfg.bind_dn}"}
+        ${lib.optionalString (cfg.bind_password_file != null) "rootpwmoddn ${cfg.bind_password_file}"}
+        ${lib.optionalString (cfg.tls_cacertfile != null) "tls_cacertfile ${cfg.tls_cacertfile}"}
         ${cfg.extraConfig}
       '';
     };
