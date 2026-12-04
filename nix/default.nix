@@ -41,11 +41,13 @@ let
     GOFLAGS = "-mod=mod";
     GOCACHE = "/tmp/go-build-fod";
     GOMODCACHE = "/tmp/go-mod-fod";
+    GOTOOLCHAIN = "local";
 
     # Vendor the dependencies and output only the vendor folder.
     buildCommand = ''
-      chmod -R +w ./ 
-      cd ./libtailscale
+      cp -r "$src/libtailscale" ./libtailscale
+      chmod -R +w ./libtailscale
+      cd libtailscale
       go mod vendor
       cp -r vendor $out
     '';
